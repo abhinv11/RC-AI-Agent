@@ -1,0 +1,7 @@
+anthropic>=2.0
+langgraph>=1.0.9
+matplotlib>=3.9
+pydantic>=2.7
+python-dotenv>=1.2.1
+rank-bm25>=0.2.2
+streamlit>=1.54.0
