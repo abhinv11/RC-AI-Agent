@@ -1,332 +1,106 @@
-# RC Agent + Markdown RAG
-## Deployed Link (version 0.1) - [RC AI Agent](https://rc-ai-agent.streamlit.app/)
+# RC Beam Design Agent (IS 456:2000)
 
-Thread-aware Reinforced Concrete (RC) beam design assistant built with LangGraph, Streamlit, and retrieval from uploaded markdown.
+**Deployed (v0.1):** [rc-ai-agent.streamlit.app](https://rc-ai-agent.streamlit.app/)
 
-The app supports:
-- multi-turn RC design conversations
-- per-thread memory and markdown retrieval (RAG)
-- worker-based design/cost/code-check pipeline
-- optional research via Tavily
-- optional engineering image generation via Gemini
+A chat assistant for preliminary design of **simply supported, singly reinforced rectangular RC beams under UDL**, to IS 456:2000. You describe the beam in plain English. **Claude** reads the request and answers code questions. A **deterministic, unit-tested IS 456 engine** does every calculation and shows its working with clause references.
 
-## Table of Contents
+> The LLM never computes a design number. Every value in the report comes from `iiti_project/is456.py`.
 
-- [What This Project Does](#what-this-project-does)
-- [Architecture](#architecture)
-- [Project Structure](#project-structure)
-- [Tech Stack](#tech-stack)
-- [Requirements](#requirements)
-- [Setup](#setup)
-- [Environment Variables](#environment-variables)
-- [Run the App](#run-the-app)
-- [How the Agent Pipeline Works](#how-the-agent-pipeline-works)
-- [Example Prompts](#example-prompts)
-- [Output You Get](#output-you-get)
-- [Troubleshooting](#troubleshooting)
-- [Deployment Checklist](#deployment-checklist)
-- [Known Limitations](#known-limitations)
+## What you get
 
-## What This Project Does
-
-This system acts as an RC design co-pilot focused on simply supported beam workflows.
-
-Given a prompt like span, load, concrete grade, and steel grade, it can:
-- classify intent (chat vs design vs code check)
-- build an execution plan
-- run design, cost, code-check, and rebar workers
-- merge outputs into a structured engineering report
-- optionally attach generated figures (section view and cost trade-off)
+- **Correct design.** The engine designs for flexure (Annex G, with the Mu,lim cap and the ductility check), minimum and maximum steel, bars that fit the width (Cl 26.3.2), shear stirrups (Table 19/20, Cl 40.4, minimum and maximum spacing), and deflection by span/d with kt (Cl 23.2.1).
+- **Optimisation.** It searches widths 230–400 mm and depths in 25 mm steps for minimum cost, minimum steel or a balance of the two. The cost covers concrete, steel (main bars, hangers and stirrups) and formwork, at rates you can edit in the sidebar.
+- **Critic.** Candidates that fail a check (often deflection or ductility) are rejected, and the agent moves on to the next one. The report lists every rejection.
+- **Show your work.** You get a table of code checks, step-by-step calculations with formulas and clauses, a cost table, and the full list of assumptions.
+- **Drawings.** A to-scale cross-section and a cost-vs-depth curve, drawn with matplotlib from the actual design.
+- **Conversation.** If an input is missing, the agent asks for it instead of guessing. "Same beam but M30" reuses your earlier inputs and shows what changed. "Compare" gives a side-by-side table of the last two designs.
+- **IS 456 Q&A.** Code questions are answered from the bundled IS 456 text (BM25 search over clauses and tables), with citations. You can upload your own markdown notes to a chat.
 
 ## Architecture
 
-The architecture is built around a LangGraph state machine.
-
-![LangGraph Architecture](rc_agent_langgraph_architecture%20%281%29.svg)
-
-### System Architecture (Visual)
-
 ```mermaid
 flowchart LR
-		U[User Query + Thread Memory] --> R[Router]
-
-		subgraph Routes
-			S[Simple Path]
-			G[RAG Path]
-			O[Complex Path]
-		end
-
-		R -->|simple| S
-		R -->|rag| G
-		R -->|complex| O
-
-		subgraph Complex Pipeline
-			O --> P[Orchestrator and Execution Plan]
-
-			subgraph Parallel Workers
-				D1[Design Worker]
-				C1[Cost Worker]
-				K1[Code Check Worker]
-			end
-
-			P --> D1
-			P --> C1
-			P --> K1
-			D1 --> RB[Rebar Worker]
-
-			C1 --> M1[Reducer]
-			K1 --> M1
-			RB --> M1
-
-			M1 --> CR[Critic]
-			CR --> MD[Markdown Report]
-			MD --> IP[Image Planner]
-			IP --> IG[Gemini Image Generator]
-			IG --> OUT[Final Response]
-		end
-
-		S --> OUT
-		G --> OUT
+    Q[User message + chat history] --> R[router<br/>Claude: intent + inputs]
+    R -->|chat| A[answer_chat<br/>BM25 IS 456 + Claude]
+    R -->|compare| C[compare<br/>last two designs]
+    R -->|design| I[resolve_inputs<br/>defaults + assumptions]
+    I -->|missing span/load| K[ask_back]
+    I -->|ok| P[plan<br/>rank candidates by objective]
+    P --> D[design<br/>take candidate i]
+    D --> CR{critic<br/>all checks pass?}
+    CR -->|no: replan i+1| D
+    CR -->|yes| RP[report<br/>markdown + drawings + Claude summary]
 ```
 
-### Request Sequence (Visual)
+| File | Role |
+|---|---|
+| `iiti_project/is456.py` | Pure IS 456 engine: input resolution, Annex G flexure, Tables 19/20 shear, deflection, bar selection, cost, candidate ranking, critic |
+| `iiti_project/RC_agent.py` | LangGraph state machine and report builder |
+| `iiti_project/rc_state.py` | Domain types: `BeamInputs`, `DesignRecord`, `Check`, `CalcStep`, `CostRates` |
+| `iiti_project/knowledge.py` | BM25 knowledge base (IS 456 plus per-chat uploads) |
+| `iiti_project/drawings.py` | Section and cost-curve figures (PNG in memory) |
+| `iiti_project/rc_tools.py` | Claude wrapper (official `anthropic` SDK, structured outputs) |
+| `iiti_project/RC_agent_frontend.py` | Streamlit UI |
+| `tests/` | Engine tests against hand calculations and code tables, plus graph tests with a fake LLM |
 
-```mermaid
-sequenceDiagram
-		participant User
-		participant UI as Streamlit UI
-		participant Graph as LangGraph App
-		participant W as Workers
-		participant Img as Gemini Image API
+See [CONTEXT.md](CONTEXT.md) for the domain glossary.
 
-		User->>UI: Ask design/query prompt
-		UI->>Graph: invoke(state)
-		Graph->>Graph: Router selects route
+## Conventions you should know
 
-		alt Complex route
-				Graph->>Graph: Orchestrator builds plan
-				par Parallel stage
-						Graph->>W: design
-						Graph->>W: cost
-						Graph->>W: code
-				and Rebar stage
-						W->>W: rebar from design
-				end
-				Graph->>Graph: reducer + critic
-				Graph->>Img: generate visuals
-				Img-->>Graph: image bytes or error reason
-		else Simple/RAG route
-				Graph->>Graph: direct response path
-		end
-
-		Graph-->>UI: final_output markdown
-		UI-->>User: report + tabs (summary/pipeline/images/logs)
-```
-
-### Core Flow
-
-1. Router classifies intent and route.
-2. Orchestrator builds an `ExecutionPlan`.
-3. Workers run in parallel where possible.
-4. Reducer merges results and computes final narrative.
-5. Critic validates consistency and can trigger replan logic.
-6. Image stage tries to create section/cost visuals and injects them into markdown.
-
-## Project Structure
-
-```text
-iiti_intership_project_slm/
-	iiti_project/
-		RC_agent.py             # LangGraph orchestration + report/image pipeline
-		RC_agent_frontend.py    # Streamlit UI with thread memory and debug tabs
-		rc_state.py             # Pydantic/TypedDict state and contracts
-		rc_tools.py             # LLM/tools, optimization, RAG ingest/search, Gemini helper
-		images/                 # Generated images written at runtime
-	pyproject.toml            # Python dependencies
-	README.md
-```
-
-## Tech Stack
-
-- Python 3.12+
-- Streamlit UI
-- LangGraph for graph orchestration
-- LangChain integrations
-- OpenAI models (LLM + embeddings)
-- FAISS for markdown retrieval
-- Tavily for optional web research
-- Gemini image generation via `google-genai`
-
-## Requirements
-
-- Python >= 3.12
-- Internet access for LLM APIs
-- API keys for selected features
+- **Loads are treated as service (unfactored) loads** unless you say "factored". For service loads the agent adds self-weight (25 kN/m³ × b × D) and applies γf = 1.5. Say "including self-weight" to skip the self-weight addition.
+- A moment you give directly is taken as the **factored** Mu. Shear is then derived assuming a UDL.
+- The defaults are M25, Fe500, 30 mm nominal cover (moderate exposure) and minimum cost. Each default used is listed under *Assumptions*.
+- The bars are one layer, with 2-legged 8 mm stirrups (fy capped at 415 for shear, Cl 40.4) and 2-10 mm hanger bars.
 
 ## Setup
 
-### Option A: venv + pip
-
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -e .
-```
-
-### Option B: uv (if installed)
-
-```bash
-uv sync
-source .venv/bin/activate
-```
-
-## Environment Variables
-
-Create a `.env` file in repo root.
-
-```env
-# Required for core chat + embeddings
-OPENAI_API_KEY=your_openai_key
-
-# Optional: web research worker
-TAVILY_API_KEY=your_tavily_key
-
-# Optional: image generation (either variable works)
-GOOGLE_API_KEY=your_gemini_or_google_ai_key
-# or
-GEMINI_API_KEY=your_gemini_or_google_ai_key
-```
-
-Notes:
-- core design/chat uses OpenAI (`gpt-4o-mini` + `text-embedding-3-small`)
-- image generation uses Gemini models and may fail if quota is exhausted
-
-## Run the App
-
-From repository root:
-
-```bash
-source .venv/bin/activate
+uv sync                      # or: python -m venv .venv && pip install -r requirements.txt
+cp .env.example .env         # then set ANTHROPIC_API_KEY
 streamlit run iiti_project/RC_agent_frontend.py
 ```
 
-Then open the local Streamlit URL shown in terminal.
+The default model is `claude-opus-5-5`; set `ANTHROPIC_MODEL` in `.env` to change it. On Streamlit Cloud, add `ANTHROPIC_API_KEY` under *App settings → Secrets*. The app reads `requirements.txt`.
 
-## How the Agent Pipeline Works
-
-### Router
-- Classifies: `chat`, `rc_design`, `cost_query`, `code_check`
-- Selects route: `simple`, `rag`, or `complex`
-- Comparison prompts are forced through full pipeline so reducer can compute deltas
-
-### Orchestrator
-- Normalizes inputs from query + sidebar defaults
-- Sets optimization goal: `min_cost`, `min_steel`, `balanced`
-- Builds parallel execution groups
-
-### Workers
-- `design`: section sizing and utilization
-- `cost`: concrete + steel quantity/cost estimate
-- `code`: flexure and minimum steel checks
-- `rebar`: practical bar selection and arrangement
-- `research`: optional external context enrichment
-
-### Reducer and Critic
-- merges worker outputs
-- prepares engineering summary and assumptions
-- validates consistency and safety messaging
-
-### Image Stage
-- prepares placeholders in markdown
-- attempts Gemini generation for two visuals
-- injects images into final markdown when available
-- if unavailable, records explicit reason in report text
-
-## Example Prompts
-
-1. Baseline design
-
-```text
-Design an RCC simply supported beam for span 6.0 m and factored UDL 28 kN/m using M30 concrete and Fe500 steel. Optimize for balanced objective. Give final dimensions b and d, required steel, rebar arrangement, code safety status, utilization, estimated total cost, and a complete markdown report.
-```
-
-2. Research-backed redesign
-
-```text
-For the same beam, do a research-backed redesign to reduce cost while staying safe. Keep code checks in output.
-```
-
-3. Comparison request
-
-```text
-Now compare this design with the previous result and show cost delta and utilization delta.
-```
-
-## Output You Get
-
-The UI provides:
-- chat report (markdown)
-- summary metrics
-- full pipeline JSON views (plan/design/cost/code/reduced)
-- generated images tab
-- execution logs tab
-
-Final markdown report typically includes:
-- design summary and explanation
-- dimensions and reinforcement
-- cost and safety
-- assumptions and conflict notes
-- comparison block when applicable
-
-## Troubleshooting
-
-### Images show as unavailable
-
-Check:
-1. `GOOGLE_API_KEY` or `GEMINI_API_KEY` is present in `.env`
-2. Gemini image quota is available (429 errors indicate exhausted quota)
-3. model access is enabled for your key
-
-### No markdown retrieval results
-
-Check:
-1. file is uploaded in current thread
-2. `faiss-cpu` installed successfully
-3. query is related to uploaded document content
-
-### Import/runtime issues
-
-Run quick checks:
+## Tests
 
 ```bash
-python -m compileall -q iiti_project
-python -c "import sys; sys.path.insert(0, 'iiti_project'); import rc_tools, RC_agent; print('ok')"
+uv run pytest -q             # or: .venv/bin/python -m pytest -q
 ```
 
-## Deployment Checklist
+The engine tests check results against hand calculations and code tables: Mu,lim for M20/Fe415 is 101.5 kN·m, Table 19 values, kt against Fig. 4, factored vs unfactored loads, bars-fit rejection, and deflection failure. The graph tests use a fake LLM. They cover ask-back, design, replanning, reuse with comparison, chat retrieval and infeasible sections.
 
-Before pushing:
+## Example prompts
 
-1. ensure `.env` is not committed
-2. run compile/import sanity checks
-3. verify Streamlit app starts cleanly
-4. verify one end-to-end design prompt
-5. optionally verify image generation path if quota is available
+1. `Design a simply supported RC beam, span 6 m, factored UDL 28 kN/m, M30, Fe500, minimum cost.`
+2. `Same beam but with M25 concrete and balanced objective.` (the report shows the change vs the previous design)
+3. `Design a beam for 7 m span carrying 5 kN/m service load.` (deflection governs, and the critic log shows the rejected sections)
+4. `Compare the last two designs.`
+5. `What does IS 456 say about minimum shear reinforcement?`
 
-Git flow:
+## Limitations
 
-```bash
-git add .
-git status
-git commit -m "docs: add detailed README and architecture"
-git push origin main
-```
+- Simply supported, rectangular, **singly reinforced**, UDL only. Continuous beams, flanged sections, doubly reinforced sections and point loads are out of scope.
+- Shear is designed for the support shear along the whole span (conservative). Curtailment, anchorage, side-face steel and crack-width checks are not done.
+- Costs are indicative unit rates, not a bill of quantities.
+- **This is a preliminary design aid. The final design must be checked and signed by a qualified structural engineer.**
 
-## Known Limitations
+## What changed in v0.2 (Claude Code hackathon)
 
-- current implementation is beam-focused in practice
-- cost model is simplified demo estimation
-- final checks are assistant-guided and not a replacement for signed structural design review
-- image generation depends on external API quota and model availability
-
----
+- **LLM.** Switched from OpenAI to **Claude** (official SDK, structured outputs, server-side refusal fallbacks). Claude no longer produces any design numbers.
+- **Engineering bugs fixed:**
+  - The load could be factored twice.
+  - Cost used effective depth `d` instead of `D`.
+  - There was no Mu,lim cap or Ast,max check.
+  - The code check used required steel instead of provided steel.
+  - The rebar fallback could report 0 mm² of steel provided.
+  - Only flexure and minimum steel were checked; shear stirrups and deflection are now designed and checked too.
+- **App bugs fixed:**
+  - The graph ran twice per message.
+  - Images were cached under a fixed filename and shared across all designs; they are replaced by deterministic drawings.
+  - Sidebar defaults were used without telling the user; the agent now asks for missing inputs.
+  - "Compare" scraped numbers from the previous answer's markdown; designs are now stored as structured records.
+  - A research stub overwrote real results; the research path is removed.
+  - The critic described in the docs did not exist; it is now implemented.
+- **Retrieval.** OpenAI embeddings + FAISS are replaced by BM25 over the bundled IS 456 text, so retrieval needs no API key. Unused dependencies (Tavily, DuckDuckGo, Gemini, MCP adapters, SQLite checkpointer) are removed.
+- **Tests.** Added 29 tests.
